@@ -165,7 +165,7 @@ int sceNotificationSend(int user_id, bool is_logged, const char *payload);
 #ifndef NOTIFICATION_ICON_DIR
 #define NOTIFICATION_ICON_DIR "/user/data/ps5save"
 #endif
-#define PS5SAVE_RELEASE "v3"
+#define PS5SAVE_RELEASE "v4"
 #define NOTIFICATION_ICON_PATH NOTIFICATION_ICON_DIR "/notification-" PS5SAVE_RELEASE ".png"
 
 static const char PS5SAVE_VERSION[] = PS5SAVE_RELEASE;
