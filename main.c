@@ -271,6 +271,12 @@ static int g_nseen = 0;
 static uint64_t g_max_game = DEF_GAME_MB * BYTES_PER_MB;
 static uint64_t g_file_cap = MAX_FILE_SZ;   /* per-file limit, 0 = none */
 static int g_daily = 0;                     /* daily_snapshots_to_keep=N, 0 = off */
+
+/* notifications=all|summary|errors. Problems and launch messages are always
+ * shown; summary drops the start and progress popups; errors also drops
+ * "Backup complete" (except after recovering from a failed pass). */
+enum {NOTIFY_ERRORS, NOTIFY_SUMMARY, NOTIFY_ALL};
+static int g_notify = NOTIFY_ALL;
 static int g_ps4saves = 0;
 static int g_ps5saves = 0;
 static int g_encrypted_saves = 0;
@@ -421,6 +427,7 @@ static void
 backup_activity_begin(void) {
   if(!g_backup_busy) {
     g_backup_busy = 1;
+    if(g_notify < NOTIFY_ALL) return;
     notify("Backing up, don't unplug the USB");
     progress_start();
   }
@@ -1729,6 +1736,20 @@ backup_entry(char *line, backup_stats_t *stats) {
     g_max_game = (uint64_t)v * BYTES_PER_MB;
     return;
   }
+  if((value = config_value(line, "notifications", NULL))) {
+    char word[16];
+    size_t n = 0;
+    while(value[n] && !isspace((unsigned char)value[n]) && n < sizeof word - 1) {
+      word[n] = (char)tolower((unsigned char)value[n]);
+      n++;
+    }
+    word[n] = 0;
+    if(!strcmp(word, "all")) g_notify = NOTIFY_ALL;
+    else if(!strcmp(word, "summary")) g_notify = NOTIFY_SUMMARY;
+    else if(!strcmp(word, "errors")) g_notify = NOTIFY_ERRORS;
+    else if(g_progress_planning) logq("Unknown notifications value: %s", word);
+    return;
+  }
   if((value = config_value(line, "daily_snapshots_to_keep", "dailybackups"))) {
     long v;
     if(!config_number(value, 0, MAX_DAILY, &v)) {
@@ -2112,7 +2133,7 @@ daily_prune(const char *today) {
     snprintf(path, sizeof path, "%s/%s", DAILY_ROOT, names[i]);
     if(!remove_tree(path)) {
       logq("Daily backup %s deleted (keeping newest %d)", names[i], g_daily);
-      notify("Old daily snapshot removed.");
+      if(g_notify >= NOTIFY_ALL) notify("Old daily snapshot removed.");
     } else {
       logq("Failed to delete old daily backup %s", names[i]);
     }
@@ -2195,7 +2216,7 @@ daily_check(void) {
   progress_finish();
   format_size(bytes, a, sizeof a);
   logq("Daily backup %s created (%s, console time %s)", ci.date, a, tz);
-  notify("Daily snapshot saved.");
+  if(g_notify >= NOTIFY_SUMMARY) notify("Daily snapshot saved.");
   daily_prune(ci.date);
 }
 
@@ -2256,6 +2277,7 @@ run_cycle(int pending_only) {
   g_interval = DEF_INTERVAL;
   g_max_game = DEF_GAME_MB * BYTES_PER_MB;
   g_daily = 0;
+  g_notify = NOTIFY_ALL;
   g_ps4saves = 0;
   g_ps5saves = 0;
   g_encrypted_saves = g_ps4trophies = g_ps5trophies = 0;
@@ -2319,7 +2341,8 @@ run_cycle(int pending_only) {
     format_size(stats.bytes, size, sizeof size);
     logq("Successful backup (%s) done in %.1f seconds.", size,
          now_seconds() - start);
-    notify("Backup complete (%s).", size);
+    if(g_notify >= NOTIFY_SUMMARY || g_last_failed)
+      notify("Backup complete (%s).", size);
     g_last_failed = 0;
   } else if(g_cycle_deferred) {
     logq("Backup pass finished; protected titles queued (%u files unchanged)", stats.unchanged);
