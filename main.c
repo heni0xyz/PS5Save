@@ -17,8 +17,8 @@ along with this program; see the file COPYING. If not, see
 /**
  * Save backup daemon for PS5.
  *
- * Reads /mnt/usb0/backup.conf and copies the listed files to
- * /mnt/usb0/backup/<original path>:
+ * Reads /mnt/usb<usb_index>/backup.conf and copies the listed files to
+ * /mnt/usb<usb_index>/backup/<original path>:
  *
  *   /data/PCSX2/Mcd001.ps2        one file
  *   /data/porpoise/saves/<star>   every file and folder below, recursively
@@ -32,7 +32,7 @@ along with this program; see the file COPYING. If not, see
  *                                  in decimal MB; default 4096 = 4.096GB
  *   daily_snapshots_to_keep=3       keep a dated snapshot (a copy of the live
  *                                 backup) of the newest N days in
- *                                 /mnt/usb0/backup_daily/YYYY-MM-DD, using the
+ *                                 /mnt/usb<usb_index>/backup_daily/YYYY-MM-DD, using the
  *                                 console's local date. 0..10, default 0 = off.
  *                                 The first run on a date creates its snapshot
  *                                 and it is never overwritten that day; it is
@@ -48,7 +48,7 @@ along with this program; see the file COPYING. If not, see
  *
  * PS4/PS5 saves are encrypted images. For each image that changed, a COPY of
  * the image is mounted (the original is only ever read), the decrypted files
- * are copied to /mnt/usb0/backup/saves/..., and the image is unmounted again.
+ * are copied to /mnt/usb<usb_index>/backup/saves/..., and the image is unmounted again.
  * A title is deferred while that same title is running, suspended or still
  * sandbox-mounted. Other titles may be backed up during gameplay. Activity is
  * checked before mounting and during copying; unknown activity fails closed.
@@ -98,10 +98,6 @@ along with this program; see the file COPYING. If not, see
 #include <ps5/kernel.h>
 #include <ps5/klog.h>
 
-
-#ifndef USB_ROOT
-#define USB_ROOT      "/mnt/usb0"
-#endif
 #ifndef HOME_ROOT
 #define HOME_ROOT     "/user/home"
 #endif
@@ -115,9 +111,19 @@ along with this program; see the file COPYING. If not, see
 #define PFSMGR_DEV    "/dev/pfsmgr"
 #endif
 
-#define CONF_PATH     USB_ROOT "/backup.conf"
-#define BACKUP_ROOT   USB_ROOT "/backup"
-#define DAILY_ROOT    USB_ROOT "/backup_daily"
+/* The below are only partial, as the usb index (0-MAX_USB_PORTS) is appended to a seperate variable before they are used */
+#define MAX_USB_PORTS           7 /* Maximum number of /mnt/usb* to check, up to and inclusive of this number */
+#define USB_ROOT_PARTIAL        "/mnt/usb"
+#define CONF_PATH_PARTIAL       "/backup.conf"
+#define BACKUP_ROOT_PARTIAL     "/backup"
+#define DAILY_ROOT_PARTIAL      "/backup_daily"
+
+/* This sets up the actual variables that are used, and in set_usb_paths() their values are actually set)*/
+static char USB_ROOT[sizeof(USB_ROOT_PARTIAL) + 2]; /* +2 is 1 for the usb index (0-MAX_USB_PORTS) that will be added, and 1 for the null terminator)*/
+static char CONF_PATH[sizeof(USB_ROOT_PARTIAL) + sizeof(CONF_PATH_PARTIAL)];
+static char BACKUP_ROOT[sizeof(USB_ROOT_PARTIAL) + sizeof(BACKUP_ROOT_PARTIAL)];
+static char DAILY_ROOT[sizeof(USB_ROOT_PARTIAL) + sizeof(DAILY_ROOT_PARTIAL)];
+
 #define MAX_DAILY     10      /* highest value for daily_snapshots_to_keep= */
 #define MAX_DAILY_DIRS 1024   /* date folders looked at when pruning */
 #define TMP_IMG       TMP_DIR "/_backup_tmp_image"
@@ -2219,6 +2225,21 @@ next_due(double started) {
   return due > now ? due : now + g_interval;
 }
 
+/** 
+ * Set the USB and related paths based on the index provided of the USB in use
+ **/
+static int 
+set_usb_paths(short index){
+  snprintf(USB_ROOT, sizeof(USB_ROOT), "%s%hd", USB_ROOT_PARTIAL, index);
+  snprintf(CONF_PATH, sizeof(CONF_PATH), "%s%s", USB_ROOT, CONF_PATH_PARTIAL);
+  snprintf(BACKUP_ROOT, sizeof(BACKUP_ROOT), "%s%s", USB_ROOT, BACKUP_ROOT_PARTIAL);
+  snprintf(DAILY_ROOT, sizeof(DAILY_ROOT), "%s%s", USB_ROOT, DAILY_ROOT_PARTIAL);
+
+  if(set_index_path() != 0){
+    return -1;
+  }
+  return 0;
+}
 
 /**
  * Run one backup pass. Returns -1 if backup.conf could not be opened.
@@ -2230,13 +2251,30 @@ run_cycle(int pending_only) {
   char size[32];
   pid_t pid = getpid();
   double start;
-  FILE *f;
+  FILE *f = NULL;
 
-  /* escape the jail so that /data and /mnt/usb0 are reachable; done on every
+  /* escape the jail so that /data and /mnt/usb<usb_index> are reachable; done on every
    * cycle in case the state was reset while the console was suspended */
   kernel_set_proc_rootdir(pid, kernel_get_root_vnode());
 
-  if(!(f = fopen(CONF_PATH, "r"))) {
+  short usb_index = -1; /* At -1, so will start at 0 and run inclusive ofr the MAX_USB_PORTS */
+  while (usb_index < MAX_USB_PORTS ){
+    usb_index++;
+    char tmp_path[sizeof(CONF_PATH)];
+    snprintf(tmp_path, sizeof(tmp_path), "%s%hd%s", USB_ROOT_PARTIAL, usb_index, CONF_PATH_PARTIAL);
+    if((f = fopen(tmp_path, "r")) != NULL) {
+      /* Set our variables as needed based on the correct usb_index and break */
+      /* Currently unimplemented, but if set_usb_paths returns anything other than 0, it closes the file and returns -1 */
+      if(set_usb_paths(usb_index) != 0){
+        fclose(f);
+        return -1;
+      }
+      break;
+    }
+  }
+
+  /* If we reached this point, none of the USB's contained a config file, so exit */
+  if(f == NULL) {
     return -1;
   }
 

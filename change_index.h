@@ -2,9 +2,20 @@
  * A missing/invalid cache causes a safe recopy, never a content-hash shortcut. */
 #ifndef CHANGE_INDEX_H
 #define CHANGE_INDEX_H
-#define INDEX_PATH BACKUP_ROOT "/.ps5save-index"
 #define INDEX_LIMIT 100000
 #define INDEX_BUCKETS 4096
+
+#define INDEX_PATH_PARTIAL "/.ps5save-index"
+#define INDEX_PATH_PART_PARTIAL ".part"
+static char INDEX_PATH[sizeof(BACKUP_ROOT) + sizeof(INDEX_PATH_PARTIAL)];
+static char INDEX_PATH_PART[sizeof(INDEX_PATH) + sizeof(INDEX_PATH_PART_PARTIAL)];
+
+/* Will be set from main.c inside set_usb_index() */
+static short set_index_path() {
+  snprintf(INDEX_PATH, sizeof(INDEX_PATH), "%s%s", BACKUP_ROOT, INDEX_PATH_PARTIAL);
+  snprintf(INDEX_PATH_PART, sizeof(INDEX_PATH_PART), "%s%s", INDEX_PATH, INDEX_PATH_PART_PARTIAL);
+  return 0;
+}
 
 typedef struct file_signature {
   int64_t size, mtime, mtime_ns, ctime, ctime_ns;
@@ -201,7 +212,9 @@ index_load(void) {
        fread(&source, 1, sizeof source, f) != sizeof source ||
        fread(&target, 1, sizeof target, f) != sizeof target) {valid = 0; break;}
     path[len] = 0;
-    if(strlen(path) != len || strncmp(path, BACKUP_ROOT "/", strlen(BACKUP_ROOT) + 1)) {valid = 0; break;}
+    char backup_tmp[sizeof(BACKUP_ROOT) + 1];
+    snprintf(backup_tmp, sizeof(backup_tmp), "%s%s", BACKUP_ROOT, "/");
+    if(strlen(path) != len || strncmp(path, backup_tmp, strlen(backup_tmp))) {valid = 0; break;}
     change_record_t *r = index_record(path, 1);
     if(!r) {valid = 0; break;}
     r->source = source; r->target = target;
@@ -214,7 +227,7 @@ static void
 index_save(void) {
   drift_report();
   if(!index_dirty) return;
-  FILE *f = fopen(INDEX_PATH ".part", "wb");
+  FILE *f = fopen(INDEX_PATH_PART, "wb");
   if(!f) {logq("Cannot save change cache; next pass may recopy files"); return;}
   int ok = fwrite("PS5IDX2\n", 1, 8, f) == 8;
   for(unsigned i = 0; i < INDEX_BUCKETS && ok; i++) {
@@ -228,8 +241,8 @@ index_save(void) {
   }
   if(fflush(f) || fsync(fileno(f))) ok = 0;
   if(fclose(f)) ok = 0;
-  if(!ok || rename(INDEX_PATH ".part", INDEX_PATH)) {
-    unlink(INDEX_PATH ".part"); logq("Cannot commit change cache");
+  if(!ok || rename(INDEX_PATH_PART, INDEX_PATH)) {
+    unlink(INDEX_PATH_PART); logq("Cannot commit change cache");
   } else index_dirty = 0;
 }
 #endif
