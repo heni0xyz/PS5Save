@@ -38,6 +38,11 @@ along with this program; see the file COPYING. If not, see
  *                                 and it is never overwritten that day; it is
  *                                 checked at every payload start, wake-up and
  *                                 at local midnight.
+ *   notify_startup=false            hide a kind of on-screen notification;
+ *   notify_backup_start=false       all default to true. Also
+ *   notify_backup_progress=false    notify_backup_complete, notify_snapshots,
+ *                                 notify_postponed and notify_errors. Hidden
+ *                                 messages still go to the log.
  *
  * Plain files larger than 100MB are skipped. A game's saves are backed up
  * completely or not at all: the size of the whole title id folder is checked
@@ -400,11 +405,45 @@ notify_v(const char *fmt, va_list ap) {
 }
 
 
+/* Notification categories, each switched on or off by a notify_* setting in
+ * backup.conf. All default to on. Messages from a category that is off still
+ * go to the log. Errors raised before backup.conf is read always show. */
+typedef enum {
+  NOTE_STARTUP,   /* notify_startup: started, snapshots enabled, replaced */
+  NOTE_BACKING,   /* notify_backup_start: "Backing up, don't unplug the USB" */
+  NOTE_PROGRESS,  /* notify_backup_progress: "Backing up... (N%)" */
+  NOTE_COMPLETE,  /* notify_backup_complete: "Backup complete (size)" */
+  NOTE_SNAPSHOT,  /* notify_snapshots: daily snapshot saved or removed */
+  NOTE_POSTPONED, /* notify_postponed: save backup waits for a title to close */
+  NOTE_ERROR,     /* notify_errors: skipped, failed or incomplete backups */
+  NOTE_COUNT
+} note_t;
+
+static const char *const note_keys[NOTE_COUNT] = {
+  "notify_startup",
+  "notify_backup_start",
+  "notify_backup_progress",
+  "notify_backup_complete",
+  "notify_snapshots",
+  "notify_postponed",
+  "notify_errors",
+};
+
+static volatile int g_note_on[NOTE_COUNT] = {1, 1, 1, 1, 1, 1, 1};
+
 /* Serialize the timer and main thread, including icon setup and notification IDs. */
 static void
-notify(const char *fmt, ...) {
+notify(note_t kind, const char *fmt, ...) {
   static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
   va_list ap;
+  if(!g_note_on[kind]) {
+    char message[2048];
+    va_start(ap, fmt);
+    vsnprintf(message, sizeof message, fmt, ap);
+    va_end(ap);
+    logq("%s", message);
+    return;
+  }
   pthread_mutex_lock(&mutex);
   va_start(ap, fmt);
   notify_v(fmt, ap);
@@ -421,7 +460,7 @@ static void
 backup_activity_begin(void) {
   if(!g_backup_busy) {
     g_backup_busy = 1;
-    notify("Backing up, don't unplug the USB");
+    notify(NOTE_BACKING, "Backing up, don't unplug the USB");
     progress_start();
   }
 }
@@ -683,7 +722,7 @@ backup_file(const char *src, const char *dst, const struct stat *st,
   if(g_file_cap && (uint64_t)st->st_size > g_file_cap) {
     if(!seen_before(label)) {
       logq("Abnormal size of %s; skipping backup", label);
-      notify("File skipped: too large.");
+      notify(NOTE_ERROR, "File skipped: too large.");
     }
     stats->skipped++;
     return;
@@ -1302,7 +1341,7 @@ cleanup:
     if(unmount_save()) {
       g_mount_stuck = 1;
       logq("Failed to unmount save image; PS4/PS5 saves backup disabled");
-      notify("Save backup paused: cleanup failed.");
+      notify(NOTE_ERROR, "Save backup paused: cleanup failed.");
       g_watch_game = 0;
       progress_finish();
       g_progress_image = 0;
@@ -1481,7 +1520,7 @@ scan_saves(const char *uid, int ps5, backup_stats_t *stats) {
         format_size(g_max_game, b, sizeof b);
         logq("Abnormal size of %s; skipping backup (%s%s, limit %s)", tlabel,
              overflow ? ">" : "", a, b);
-        notify("Game saves skipped: size limit exceeded.");
+        notify(NOTE_ERROR, "Game saves skipped: size limit exceeded.");
       }
       stats->skipped++;
       continue;
@@ -1508,7 +1547,7 @@ scan_saves(const char *uid, int ps5, backup_stats_t *stats) {
         format_size(data_free(), b, sizeof b);
         logq("Not enough internal storage for %s (need %s, free %s); "
              "skipping backup", tlabel, a, b);
-        notify("Game saves skipped: not enough console storage.");
+        notify(NOTE_ERROR, "Game saves skipped: not enough console storage.");
       }
       stats->skipped++;
       continue;
@@ -1524,7 +1563,7 @@ scan_saves(const char *uid, int ps5, backup_stats_t *stats) {
         format_size(usb_free(), b, sizeof b);
         logq("Not enough space on USB for %s (need ~%s, free %s); "
              "skipping backup", tlabel, a, b);
-        notify("Game saves skipped: not enough USB space.");
+        notify(NOTE_ERROR, "Game saves skipped: not enough USB space.");
       }
       stats->skipped++;
       continue;
@@ -1685,6 +1724,39 @@ config_number(const char *value, long min, long max, long *out) {
   }
   *out = v;
   return 1;
+}
+
+/**
+ * Read the notify_* settings before a pass starts, so they apply to every
+ * notification of the pass no matter where they sit in backup.conf. Like the
+ * other settings they start from their defaults (on) each pass.
+ **/
+static void
+load_notify_settings(FILE *f) {
+  char line[PATH_MAX + 16];
+  int on[NOTE_COUNT];
+
+  for(int i = 0; i < NOTE_COUNT; i++) on[i] = 1;
+  while(fgets(line, sizeof line, f)) {
+    char *p = line;
+    size_t len;
+    while(*p == ' ' || *p == '\t') p++;
+    len = strlen(p);
+    while(len > 0 && (p[len-1] == '\n' || p[len-1] == '\r' ||
+                      p[len-1] == ' '  || p[len-1] == '\t')) {
+      p[--len] = 0;
+    }
+    if(strncmp(p, "notify_", 7)) continue;
+    for(int i = 0; i < NOTE_COUNT; i++) {
+      const char *value = config_value(p, note_keys[i], NULL);
+      if(value) {
+        parse_bool(value, &on[i]);
+        break;
+      }
+    }
+  }
+  for(int i = 0; i < NOTE_COUNT; i++) g_note_on[i] = on[i];
+  rewind(f);
 }
 
 /**
@@ -2112,7 +2184,7 @@ daily_prune(const char *today) {
     snprintf(path, sizeof path, "%s/%s", DAILY_ROOT, names[i]);
     if(!remove_tree(path)) {
       logq("Daily backup %s deleted (keeping newest %d)", names[i], g_daily);
-      notify("Old daily snapshot removed.");
+      notify(NOTE_SNAPSHOT, "Old daily snapshot removed.");
     } else {
       logq("Failed to delete old daily backup %s", names[i]);
     }
@@ -2169,7 +2241,7 @@ daily_check(void) {
       format_size(usb_free(), b, sizeof b);
       logq("Not enough space on USB for daily backup %s (need ~%s, free %s); "
            "skipping", ci.date, a, b);
-      notify("Daily snapshot skipped: not enough USB space.");
+      notify(NOTE_ERROR, "Daily snapshot skipped: not enough USB space.");
     }
     return;
   }
@@ -2187,7 +2259,7 @@ daily_check(void) {
     snprintf(key, sizeof key, "daily-fail:%s", ci.date);
     if(!seen_before(key)) {
       logq("Failed to create daily backup %s", ci.date);
-      notify("Daily snapshot could not be saved.");
+      notify(NOTE_ERROR, "Daily snapshot could not be saved.");
     }
     return;
   }
@@ -2195,7 +2267,7 @@ daily_check(void) {
   progress_finish();
   format_size(bytes, a, sizeof a);
   logq("Daily backup %s created (%s, console time %s)", ci.date, a, tz);
-  notify("Daily snapshot saved.");
+  notify(NOTE_SNAPSHOT, "Daily snapshot saved.");
   daily_prune(ci.date);
 }
 
@@ -2239,6 +2311,7 @@ run_cycle(int pending_only) {
   if(!(f = fopen(CONF_PATH, "r"))) {
     return -1;
   }
+  load_notify_settings(f);
 
   progress_reset();
   index_load();
@@ -2246,7 +2319,7 @@ run_cycle(int pending_only) {
   g_cycle_deferred = 0;
   g_backup_busy = 0;
   if(!g_start_notified) {
-    notify("Backup utility started");
+    notify(NOTE_STARTUP, "Backup utility started");
     g_start_notified = 1;
   }
   memset(&stats, 0, sizeof stats);
@@ -2312,14 +2385,14 @@ run_cycle(int pending_only) {
     if(!g_last_failed) {
       logq("Failed to backup (%u file(s) failed, %u copied)",
            stats.failed, stats.copied);
-      notify("Backup incomplete (%u failed).", stats.failed);
+      notify(NOTE_ERROR, "Backup incomplete (%u failed).", stats.failed);
     }
     g_last_failed = 1;
   } else if(stats.copied || (g_last_failed && !g_cycle_deferred)) {
     format_size(stats.bytes, size, sizeof size);
     logq("Successful backup (%s) done in %.1f seconds.", size,
          now_seconds() - start);
-    notify("Backup complete (%s).", size);
+    notify(NOTE_COMPLETE, "Backup complete (%s).", size);
     g_last_failed = 0;
   } else if(g_cycle_deferred) {
     logq("Backup pass finished; protected titles queued (%u files unchanged)", stats.unchanged);
@@ -2417,19 +2490,19 @@ main(void) {
   kernel_set_proc_rootdir(getpid(), kernel_get_root_vnode());
   lock = acquire_lock();
   if(lock < 0) {
-    notify("Backup could not start: instance lock unavailable.");
+    notify(NOTE_ERROR, "Backup could not start: instance lock unavailable.");
     return EXIT_FAILURE;
   }
 
   if(!(g_buf = malloc(COPY_BUF_SZ))) {
-    notify("Backup could not start: not enough memory.");
+    notify(NOTE_ERROR, "Backup could not start: not enough memory.");
     return EXIT_FAILURE;
   }
 
   /* Initial backup immediately; subsequent regular deadlines use monotonic time. */
   started = now_seconds();
   if(run_cycle(0) < 0) {
-    notify("backup.conf not found on USB.");
+    notify(NOTE_ERROR, "backup.conf not found on USB.");
     return EXIT_FAILURE;
   }
   if(g_daily > 0) {
@@ -2442,7 +2515,7 @@ main(void) {
     format_offset(ci.offset_min, tz, sizeof tz);
     logq("Daily backups on: keeping newest %d (console date %s, %s)",
          g_daily, ci.date, tz);
-    notify("Daily snapshots enabled (%d kept).", g_daily);
+    notify(NOTE_STARTUP, "Daily snapshots enabled (%d kept).", g_daily);
   }
 
   due = next_due(started);
@@ -2455,7 +2528,7 @@ main(void) {
 #endif
     int wake = wait_until(due, lock);
     if(wake == 1) {
-      notify("Previous backup instance stopped.");
+      notify(NOTE_STARTUP, "Previous backup instance stopped.");
       break;
     }
 
@@ -2464,7 +2537,7 @@ main(void) {
       /* USB drive may still be mounting after rest mode: retry shortly and
        * only complain if it stays missing */
       if(++missing == MISSING_TRIES) {
-        notify("backup.conf not found on USB.");
+        notify(NOTE_ERROR, "backup.conf not found on USB.");
       }
       pending_retry_after = now_seconds() + SLICE_SEC * 3;
       due = pending_retry_after;
